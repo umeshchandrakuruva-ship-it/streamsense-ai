@@ -1,0 +1,234 @@
+name: StreamSense AI CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+env:
+  PYTHON_VERSION: "3.11"
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}/dashboard
+
+jobs:
+  # ── Code Quality ──────────────────────────────────────────────────
+  lint-and-format:
+    name: Code Quality Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install linting dependencies
+        run: pip install black isort flake8 mypy
+
+      - name: Check code formatting (Black)
+        run: black --check --diff .
+
+      - name: Check import ordering (isort)
+        run: isort --check-only --diff .
+
+      - name: Lint (flake8)
+        run: flake8 . --max-line-length=100 --exclude=.git,venv,__pycache__
+
+  # ── Unit Tests ────────────────────────────────────────────────────
+  test:
+    name: Unit & Integration Tests
+    runs-on: ubuntu-latest
+    needs: lint-and-format
+
+    services:
+      kafka:
+        image: confluentinc/cp-kafka:7.6.0
+        ports:
+          - 9092:9092
+        env:
+          KAFKA_BROKER_ID: 1
+          KAFKA_ZOOKEEPER_CONNECT: "zookeeper:2181"
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run unit tests
+        run: |
+          pytest tests/unit/ -v \
+            --cov=producer \
+            --cov=llm \
+            --cov=ml \
+            --cov-report=xml \
+            --cov-report=term-missing \
+            --junitxml=test-results.xml
+
+      - name: Run integration tests
+        run: pytest tests/integration/ -v --timeout=60
+        env:
+          KAFKA_BOOTSTRAP_SERVERS: localhost:9092
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY_TEST }}
+
+      - name: Upload test results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: test-results.xml
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: ./coverage.xml
+          token: ${{ secrets.CODECOV_TOKEN }}
+
+  # ── dbt Tests ─────────────────────────────────────────────────────
+  dbt-test:
+    name: dbt Model Tests
+    runs-on: ubuntu-latest
+    needs: lint-and-format
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dbt
+        run: pip install dbt-core dbt-duckdb
+
+      - name: dbt deps
+        working-directory: dbt/
+        run: dbt deps
+
+      - name: dbt compile (validate SQL)
+        working-directory: dbt/
+        run: dbt compile --profiles-dir .
+
+      - name: dbt test (schema + data tests)
+        working-directory: dbt/
+        run: dbt test --profiles-dir . --store-failures
+        env:
+          DBT_TARGET: ci
+
+  # ── ML Model Validation ───────────────────────────────────────────
+  ml-validation:
+    name: ML Model Validation
+    runs-on: ubuntu-latest
+    needs: test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install ML dependencies
+        run: pip install scikit-learn torch numpy pandas mlflow
+
+      - name: Train and validate models
+        run: |
+          python ml/training/train_models.py --quick-mode --n-samples 5000
+        env:
+          MLFLOW_TRACKING_URI: sqlite:///mlflow.db
+
+      - name: Assert minimum F1 score
+        run: |
+          python -c "
+          import json
+          with open('ml/metrics.json') as f:
+              metrics = json.load(f)
+          assert metrics['f1_score'] >= 0.90, f'F1 score {metrics[\"f1_score\"]} below threshold 0.90'
+          print(f'✅ F1 score: {metrics[\"f1_score\"]:.4f} >= 0.90')
+          "
+
+  # ── Docker Build ──────────────────────────────────────────────────
+  docker-build:
+    name: Build & Push Docker Image
+    runs-on: ubuntu-latest
+    needs: [test, dbt-test, ml-validation]
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha,prefix=sha-
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            latest
+
+      - name: Build and push
+        uses: docker/build-push-action@v5
+        with:
+          context: ./dashboard
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ── Deploy (Production) ───────────────────────────────────────────
+  deploy:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: docker-build
+    if: github.ref == 'refs/heads/main'
+    environment: production
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy to ECS / EC2
+        run: |
+          echo "🚀 Deploying StreamSense AI to production..."
+          # In real deployment: 
+          # aws ecs update-service --cluster streamsense --service dashboard --force-new-deployment
+          echo "✅ Deployment triggered"
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION: us-east-1
+
+      - name: Notify Slack
+        uses: 8398a7/action-slack@v3
+        with:
+          status: ${{ job.status }}
+          text: "StreamSense AI deployed to production 🚀"
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        if: always()

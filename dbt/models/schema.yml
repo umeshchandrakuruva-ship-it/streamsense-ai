@@ -1,0 +1,82 @@
+version: 2
+
+sources:
+  - name: bronze
+    description: "Raw streaming data from PySpark Delta Lake Bronze layer"
+    tables:
+      - name: transactions
+        description: "Parsed and feature-engineered transaction events"
+        columns:
+          - name: event_id
+            tests: [unique, not_null]
+          - name: amount
+            tests:
+              - not_null
+              - dbt_utils.accepted_range:
+                  min_value: 0
+                  inclusive: false
+          - name: status
+            tests:
+              - accepted_values:
+                  values: [SUCCESS, FAILED, DECLINED, PENDING]
+
+  - name: silver
+    tables:
+      - name: anomaly_explanations
+        description: "LLM-generated anomaly explanations"
+        columns:
+          - name: event_id
+            tests: [not_null]
+          - name: severity
+            tests:
+              - accepted_values:
+                  values: [LOW, MEDIUM, HIGH, CRITICAL]
+
+models:
+  - name: stg_transactions
+    description: "Cleaned, deduplicated transaction events (Silver layer)"
+    config:
+      tags: [streaming, silver]
+    columns:
+      - name: event_id
+        tests: [unique, not_null]
+        description: "Globally unique event identifier"
+      - name: amount
+        tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              min_value: 0
+              inclusive: false
+        description: "Transaction amount in USD"
+      - name: transaction_size_bucket
+        tests:
+          - accepted_values:
+              values: [MICRO, SMALL, MEDIUM, LARGE, ENTERPRISE]
+      - name: rule_risk_score
+        tests:
+          - dbt_utils.accepted_range:
+              min_value: 0
+              max_value: 5
+              inclusive: true
+
+  - name: mart_transaction_summary
+    description: "Business-ready aggregated transaction metrics (Gold layer)"
+    config:
+      tags: [gold, bi-ready]
+    columns:
+      - name: total_transactions
+        tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              min_value: 0
+      - name: success_rate_pct
+        tests:
+          - dbt_utils.accepted_range:
+              min_value: 0
+              max_value: 100
+      - name: ml_anomaly_rate_pct
+        description: "Percentage of ML-flagged anomalies in the batch"
+        tests:
+          - dbt_utils.accepted_range:
+              min_value: 0
+              max_value: 100

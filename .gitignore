@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+.env
+ml/models/*.pkl
+ml/models/*.pt
+mlruns/
+data/raw/
+*.parquet
+airflow/logs/
+airflow/airflow.db
+.DS_Store
+htmlcov/
+.coverage
+coverage.xml
